@@ -174,7 +174,7 @@
         <span class="sync-label" role="status">{{ syncActive() ? '同步中' : syncLabel() }}</span>
       </summary>
       <div class="sync-panel">
-        <p>{{ sync().message || (syncActive() ? '正在后台同步，本机图片仍可浏览和下载。' : syncLabel()) }}</p>
+        <p>{{ accountSync().message || (syncActive() ? '正在后台同步，本机图片仍可浏览和下载。' : syncLabel()) }}</p>
         @if (imageUploads()) {
           <p>正在同步 {{ imageUploads() }} 张原图。</p>
         }
@@ -194,7 +194,19 @@
     </details>
   </div>
 </header>
-@if (switchNotice()) {
+@if (heldNotice()) {
+  <!-- 换了账号时主区收着，所以放在外面：在哪一页都看得到原因，也能取消 -->
+  <div class="notice">
+    <p role="alert">{{ heldNotice() }}</p>
+    @if (filmExporting()) {
+      <button class="secondary sm" (click)="film()?.cancelExport()" type="button">取消导出</button>
+    } @else {
+      <button class="secondary sm" [disabled]="workspaceChecking()" (click)="switchNow()" type="button">
+        现在换过去
+      </button>
+    }
+  </div>
+} @else if (switchNotice()) {
   <p class="notice" role="status">正在切换本机工作区…</p>
 } @else if (identityBlocked() && storageMessage()) {
   <!-- 主区这时藏着，里面的说明看不到 -->
@@ -564,9 +576,13 @@
         @if (relayNotice() || (error() && !panelError())) {
           <p class="inline-alert" role="alert">{{ relayNotice() || error() }}</p>
         }
+        @if (switchReason()) {
+          <p class="inline-alert" id="switch-reason">{{ switchReason() }}</p>
+        }
         <button
           class="primary generate-button"
           [attr.aria-busy]="sending()"
+          [attr.aria-describedby]="switchReason() ? 'switch-reason' : null"
           [disabled]="!canGenerate()"
           (click)="generate()"
         >
@@ -715,6 +731,7 @@
         [showOperationTabs]="false"
         [signInState]="signInState()"
         [store]="mediaStore()"
+        [switchReason]="switchReason()"
         [workspaceKey]="currentProfileId()"
         (catalogRead)="mediaCatalog.set($event)"
       />
@@ -743,7 +760,11 @@
         [relayAccount]="relayAccount()"
         [signInState]="signInState()"
         [store]="mediaStore()"
+        [switchReason]="switchReason()"
         (creditsChanged)="refreshCredits()"
+        (exportEnded)="filmEnded($event)"
+        (exportStarted)="filmStarted()"
+        (openLibrary)="navigate('library', $event)"
         (openMusic)="navigate('music', $event)"
         (openStudio)="navigate('studio', $event)"
       />
@@ -1035,14 +1056,14 @@
               <div class="card-photo">
                 @if (media.kind === 'audio' && preview) {
                   <audio
-                    [attr.aria-label]="'播放音频：' + mediaTitle(media)"
+                    [attr.aria-label]="'播放音频：' + mediaName(media)"
                     [src]="preview"
                     controls
                     preload="metadata"
                   ></audio>
-                } @else if (media.kind === 'video' && preview) {
+                } @else if ((media.kind === 'video' || media.kind === 'film') && preview) {
                   <video
-                    [attr.aria-label]="'播放视频：' + mediaTitle(media)"
+                    [attr.aria-label]="'播放视频：' + mediaName(media)"
                     [src]="preview"
                     controls
                     preload="metadata"
@@ -1066,6 +1087,7 @@
                   {{
                     media.kind === 'audio' ? '音频'
                     : media.kind === 'video' ? '视频'
+                    : media.kind === 'film' ? '成片'
                     : 'Transcript'
                   }}
                 </span>
@@ -1076,14 +1098,20 @@
               </div>
               <div class="work-actions">
                 @if (media.kind !== 'transcript' && !preview && media.status === 'saved') {
-                  <button [disabled]="mediaPreviewLoading(media)" (click)="previewMedia(media)">
+                  <button
+                    [attr.aria-label]="(mediaPreviewLoading(media) ? '读取中：' : '播放预览：') + mediaName(media)"
+                    [disabled]="mediaPreviewLoading(media)"
+                    (click)="previewMedia(media)"
+                  >
                     {{ mediaPreviewLoading(media) ? '读取中…' : '播放预览' }}
                   </button>
                 }
                 @if (media.status === 'saved') {
-                  <button (click)="downloadMedia(media)">↓ 下载</button>
+                  <button [attr.aria-label]="'下载：' + mediaName(media)" (click)="downloadMedia(media)">↓ 下载</button>
                 }
-                <button class="danger" (click)="deleteMedia(media)">删除本机</button>
+                <button class="danger" [attr.aria-label]="'删除本机：' + mediaName(media)" (click)="deleteMedia(media)">
+                  删除本机
+                </button>
               </div>
             </article>
           }
@@ -1791,8 +1819,8 @@
           @if (lastSyncedAt()) {
             <p>最近成功：{{ lastSyncedAt() }}</p>
           }
-          @if (sync().message) {
-            <p class="notice" role="status">{{ sync().message }}</p>
+          @if (accountSync().message) {
+            <p class="notice" role="status">{{ accountSync().message }}</p>
           }
           @if (targetKind() === 'platform' && syncInitialized()) {
             <article class="notice" aria-label="图片原图同步">
@@ -1938,7 +1966,7 @@
               }
             </article>
           }
-          @if (sync().confirmation; as confirmation) {
+          @if (accountSync().confirmation; as confirmation) {
             <p>
               {{
                 confirmation.newCopy ? '此账号已有同步工作区，将打开独立本机副本；当前内容保留。'
@@ -1991,7 +2019,7 @@
               </button>
             </div>
           }
-          @for (conflict of sync().conflicts; track conflict.id) {
+          @for (conflict of accountSync().conflicts; track conflict.id) {
             <article class="notice">
               <h3>
                 {{
@@ -2031,12 +2059,15 @@
               </div>
             </article>
           }
+          @if (filmExporting() && (availableProfiles().length > 1 || previousCopies().length)) {
+            <p class="notice" role="status">正在导出视频，结束或取消以后才能换本机副本、接入旧副本。</p>
+          }
           @if (availableProfiles().length > 1) {
             <label for="workspace-profile">本机副本</label>
             <select
               class="field"
               id="workspace-profile"
-              [disabled]="settingsBusy()"
+              [disabled]="settingsBusy() || filmExporting()"
               [ngModel]="currentProfileId()"
               (ngModelChange)="selectWorkspace($event)"
             >
@@ -2062,7 +2093,7 @@
                 @if (copy.adoptable) {
                   <button
                     class="secondary sm"
-                    [disabled]="settingsBusy() || adoptingWorkspace()"
+                    [disabled]="settingsBusy() || filmExporting() || adoptingWorkspace()"
                     (click)="adoptPreviousWorkspace(copy.id)"
                     type="button"
                   >

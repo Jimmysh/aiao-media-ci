@@ -44,8 +44,10 @@ export interface FilmVoicesPage {
   appSessionRequired(): boolean;
   /** 已经登录，可以用平台的能力。 */
   authReady(): boolean;
-  /** 正在核对本机工作区，先不能提交。 */
+  /** 正在核对本机工作区，或者要用户先换过去，先不能提交。 */
   paused(): boolean;
+  /** 要用户先换过去时的说明；只是在核对时是空的。 */
+  switchReason(): string;
   /** 已经核对完的账号。 */
   account(): string | null;
   signInState(): SignInState;
@@ -69,6 +71,8 @@ interface VoiceRun {
   readonly capability: TextToSpeechCapability;
   readonly userId: string;
   readonly signal: AbortSignal;
+  /** 这一批里提交出去的文案。说「没有扣积分」要照它来：声音、文案途中都可能改掉，从工程里看不出来。 */
+  readonly submitted: Set<string>;
 }
 
 /** 旧版的配音任务没有记语言和语速，对不上，不算。 */
@@ -198,8 +202,8 @@ export class FilmVoices {
   readonly cost = computed(() => this.needed().length * (this.capability()?.credits ?? 0));
   /** 提交过、还没有取回来的段数。 */
   readonly unfinished = computed(() => [...this.shots().values()].filter(state => state === 'waiting').length);
-  /** 其中现在的账号就能接着取的。 */
-  readonly fetchable = computed(() => this.unfetched().length);
+  /** 其中现在的账号就能接着取的。先不能提交时也不取，以后会自己接着取。 */
+  readonly fetchable = computed(() => (this.page.paused() ? 0 : this.unfetched().length));
   /** 以前配过、不花积分就能用上的镜头数。 */
   readonly reusable = computed(() => {
     const project = this.page.project();
@@ -215,14 +219,18 @@ export class FilmVoices {
   });
   /** 正在生成，或者要等平台，可以先停下。 */
   readonly stoppable = computed(() => this.generating() || (this.fetching() && this.retrieval()!.waiting));
+  /** 要用户先换本机工作区时的说明，不用换时是空的。没有登录时先说登录。 */
+  readonly switchFirst = computed(() => (this.page.authReady() ? this.page.switchReason() : ''));
+  /** 平台没有开放配音。目录还没有读到时不知道，不算。 */
+  readonly closed = computed(() => this.catalog()?.length === 0);
   /** 现在不能生成的原因，能生成时是空的。 */
   readonly blocked = computed(() => {
     if (!this.page.authReady()) return '登录平台账号后才能生成配音，每段扣一次积分。';
-    if (this.page.paused()) return '正在核对本机工作区，核对完就能生成配音。';
+    // 换过去、核对完也一样不能生成
+    if (this.closed()) return '平台还没有开放配音，请联系管理员。';
+    if (this.page.paused()) return this.switchFirst() || '正在核对本机工作区，核对完就能生成配音。';
     if (this.batch() && !this.generating()) return '另一个成片的配音还在生成，做完就能在这里生成。';
-    const catalog = this.catalog();
-    if (!catalog) return this.catalogProblem() || '正在读取可用的声音…';
-    if (!catalog.length) return '平台还没有开放配音，请联系管理员。';
+    if (!this.catalog()) return this.catalogProblem() || '正在读取可用的声音…';
     return this.offered() ? '' : '选过的声音平台不再提供，请重新选一个。已有的配音照常可以用。';
   });
 
@@ -279,13 +287,22 @@ export class FilmVoices {
     if (capability) this.chooseModel(capability);
   }
 
-  /** 打开工程、账号核对完时调用：用上已经存好的，再接着取没取完的。不会提交新的。 */
+  /**
+   * 打开工程、账号核对完时调用：用上已经存好的，再接着取没取完的。不会提交新的。
+   * 等用户换本机工作区时只用上已经存好的，不去平台取；只是在核对时什么都不做，核对完会再来一次。
+   */
   async resume(): Promise<void> {
     const projectId = this.projectId();
     if (projectId !== this.opened) {
       this.opened = projectId;
       this.problem.set('');
+      this.notice.set('');
       this.refusals.set(new Map());
+    }
+    if (this.page.paused()) {
+      // 正在取的让它取完；正在生成的，做完这一段再看
+      if (this.page.switchReason() && !this.fetching()) await this.retrieve(() => undefined);
+      return;
     }
     // 接着取的时候，「已停下」就过时了
     this.notice.set('');
@@ -427,7 +444,7 @@ export class FilmVoices {
       this.useStored();
       this.checked.set(projectId);
       const tried = new Set<string>();
-      for (;;) {
+      while (!this.page.paused()) {
         const task = this.unfetched().find(item => !tried.has(item.id));
         if (!task) break;
         if (!tried.size) started();
@@ -465,7 +482,11 @@ export class FilmVoices {
     // 别处正在做的不用提交，这一次结束以后接着取
     if (this.unfetched().length) this.resumeLater = true;
     if (!this.textsOf(shotId).length) {
-      if (reused) this.notice.set('已经用上以前生成的配音，没有扣积分。');
+      this.notice.set(
+        this.voiced(shotId) || (reused && !shotId) ?
+          '已经用上以前生成的配音，没有扣积分。'
+        : '别处已经提交过这些配音，这次没有再提交，也没有扣积分。'
+      );
       return;
     }
     // 价格可能刚改过，要按最新的问
@@ -484,7 +505,14 @@ export class FilmVoices {
     if (!credits) return;
     const { available } = credits.account;
     if (available < total) throw new Error(`可用积分不足：这次需要 ${total} 积分，现在可用 ${available} 积分。`);
-    await this.submitAll(texts, { projectId, speaker, capability, userId: access.userId, signal });
+    await this.submitAll(texts, {
+      projectId,
+      speaker,
+      capability,
+      userId: access.userId,
+      signal,
+      submitted: new Set()
+    });
   }
 
   private async submitAll(texts: readonly string[], run: VoiceRun): Promise<void> {
@@ -500,15 +528,32 @@ export class FilmVoices {
       this.explainRest(texts.slice(index), run);
       return;
     }
+    this.explainDropped(texts, run);
+  }
+
+  /** 做完了，但有的文案途中改掉或删掉了：说明有几段没有生成。 */
+  private explainDropped(texts: readonly string[], run: VoiceRun): void {
+    const project = this.page.project();
+    if (run.signal.aborted || project?.id !== run.projectId) return;
+    const used = new Set(project.shots.map(shot => shot.text.trim()));
+    const dropped = this.unmade(texts, run).filter(text => !used.has(text)).length;
+    if (!dropped) return;
+    const again = this.needed().length ? '请看过最新的内容，再点一次。' : '';
+    this.notice.set(`有 ${dropped} 段的文案已经改过或删掉，没有生成，也没有扣积分。${again}`);
   }
 
   /** 停在半路：说明还有几段没有提交。关掉了，或者已经打开别的工程，就不说。 */
-  private explainRest(texts: readonly string[], { projectId, signal }: VoiceRun): void {
-    if (this.lifetime.signal.aborted || this.projectId() !== projectId) return;
-    const left = texts.filter(text => !this.stored(text) && !this.find(text)).length;
+  private explainRest(texts: readonly string[], run: VoiceRun): void {
+    if (this.lifetime.signal.aborted || this.projectId() !== run.projectId) return;
+    const left = this.unmade(texts, run).length;
     const rest = left ? `还有 ${left} 段没有生成，也没有扣积分。` : '';
-    if (signal.aborted) this.notice.set(`已停下。提交过的以后可以接着取回，不会重复扣积分。${rest}`);
+    if (run.signal.aborted) this.notice.set(`已停下。提交过的以后可以接着取回，不会重复扣积分。${rest}`);
     else this.problem.update(reason => `${reason}${rest}`);
+  }
+
+  /** 既没有在这一批里提交过，也没有别处做的。 */
+  private unmade(texts: readonly string[], { submitted }: VoiceRun): string[] {
+    return texts.filter(text => !submitted.has(text) && !this.stored(text) && !this.find(text));
   }
 
   /** 提交一段，等它做完。返回要不要接着做下一段。 */
@@ -528,14 +573,19 @@ export class FilmVoices {
     this.waiting.set(id, this.wanting(text));
     this.refusals.update(refusals => new Map([...refusals].filter(([key]) => key !== text)));
     this.spent = true;
+    run.submitted.add(text);
     const refused = await this.until(
       signal,
       this.runner.exclusively(id, signal, () => this.runner.generate(this.store, request, submission, access, signal))
     ).catch((error: unknown) => {
+      // 发出去以后的错误都在里面处理，抛出来的是没记下来、没有发出去的
+      run.submitted.delete(text);
       if (messageOf(error) !== replacedSubmission) throw error;
       return 'replaced' as const;
     });
     if (signal.aborted) return false;
+    // 平台没有接单
+    if (refused === 'refused') run.submitted.delete(text);
     // 登记以后、发送之前，别处又登记了同一句：这边什么都没发出去，重新看一遍由谁来做
     if (refused === 'replaced') return this.submit(text, run);
     if (refused === 'refused') await this.adoptUpdated(run, text);
@@ -577,7 +627,8 @@ export class FilmVoices {
     await this.refresh(signal);
     const project = this.page.project();
     if (project?.id !== projectId) throw new Error('打开了另一个工程，剩下的没有提交。');
-    if (this.page.paused()) throw new Error('正在核对本机工作区，请稍后再点一次。');
+    // 要先换过去的，状态里会说；这里的话会留着，以后不用换了就不对，只说还有几段
+    if (this.page.paused()) throw new Error(this.switchFirst() ? '' : '正在核对本机工作区，请稍后再点一次。');
     if (!project.narration) throw new Error(unvoiced);
     const now = this.speaker();
     if (!now || !sameSpeaker(now, speaker)) throw new Error('工程的声音已经换过。');
@@ -619,6 +670,7 @@ export class FilmVoices {
 
   /** 读一遍本机的任务和音频。先读任务：记成做好了的，音频一定已经在。 */
   private async refresh(signal: AbortSignal): Promise<void> {
+    const before = this.tasks();
     const stored = await this.runner.readTasks(this.store);
     const tasks = stored.tasks.filter(isVoiceTask);
     signal.throwIfAborted();
@@ -626,6 +678,8 @@ export class FilmVoices {
     await this.runner.closeSubmissions(this.store, tasks.filter(concluded));
     const audio = await this.savedAudio();
     signal.throwIfAborted();
+    // 读的时候这边又记过任务，例如记录了核查：读到的可能是旧的，再读一遍
+    if (this.tasks() !== before) return this.refresh(signal);
     this.runner.adopt(stored);
     this.tasks.set(tasks);
     this.audio.set(audio);
@@ -733,6 +787,13 @@ export class FilmVoices {
     const shots = this.page.project()?.shots.filter(shot => !shotId || shot.id === shotId) ?? [];
     const texts = shots.filter(shot => pending.includes(states.get(shot.id)!)).map(shot => shot.text.trim());
     return [...new Set(texts)].filter(text => !this.stored(text));
+  }
+
+  /** 要配音的都配好了。只看一个镜头时带上它的标识。 */
+  private voiced(shotId?: string): boolean {
+    return [...this.shots()].every(
+      ([id, state]) => (shotId && id !== shotId) || state === 'ready' || state === 'silent'
+    );
   }
 
   /** 只看工程和本机的音频，不看正在做什么。 */

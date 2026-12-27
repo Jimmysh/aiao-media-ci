@@ -244,13 +244,16 @@
           @if (operation() === 'speech-to-text' && inputMessage()) {
             <p class="media-status" role="status">{{ inputMessage() }}</p>
           }
+          @if (switchReason() && !closed()) {
+            <p class="media-status">{{ switchReason() }}</p>
+          }
           @if (taskNotice(); as notice) {
             <p class="media-status" id="media-task-notice" role="status">{{ notice }}</p>
           } @else if (closed()) {
             <!-- 不能提交，登录和核对的说明用不上 -->
           } @else if (!authReady()) {
             <p class="media-status">登录平台账号并取得积分后即可生成媒体。</p>
-          } @else if (paused()) {
+          } @else if (paused() && !switchReason()) {
             <p class="media-status">正在核对本机工作区，核对完就能提交。</p>
           }
           @if (credits(); as account) {

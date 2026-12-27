@@ -954,6 +954,49 @@ describe('联合部署：媒体任务等账号核对完，只由提交它的账�
     expect(r.text()).not.toContain('正在核对本机工作区');
   });
 
+  it('要先换副本才能提交时，说清先点哪里，不说正在核对', async () => {
+    const reason = '请先点页面最上面的「现在换过去」，才能提交新的生成任务。';
+    const r = await openPage({ owner: accountA });
+    await r.signIn(accountA);
+    fill(r, nextId);
+    r.set('paused', true);
+    r.set('switchReason', reason);
+    await r.signIn(accountA);
+    expect(r.text()).toContain(reason);
+    expect(r.text()).not.toContain('正在核对本机工作区');
+    r.set('paused', false);
+    // 点了提交、还在查积分时才要换
+    Object.assign(r.page.client(), {
+      credits: vi.fn(async () => {
+        r.set('paused', true);
+        return { account: { available: 10 } };
+      })
+    });
+    await r.page.submit();
+    // 要先做什么写在按钮旁边；报错会留着，不能提一个以后可能没有了的按钮
+    expect(r.page.error()).toBe('没有提交，本次未扣积分。');
+    const file = new NodeFile([new Uint8Array(76)], '录音.wav', { type: 'audio/wav' });
+    await r.page.selectFile({ target: { files: [file], value: '' } } as unknown as Event);
+    expect(r.page.error()).toBe('「ASR 转写」：这段音频没有上传，请稍后再选一次。');
+  });
+
+  it('页面上有没取完的任务，照样说清要先换副本', async () => {
+    const reason = '请先点页面最上面的「现在换过去」，才能提交新的生成任务。';
+    const r = await openPage({ owner: accountA });
+    r.set('accountNotice', '这个账号的本机副本还没有核对完');
+    r.set('paused', true);
+    r.set('switchReason', reason);
+    await r.signIn(null);
+    expect(r.text()).toContain('这个账号的本机副本还没有核对完');
+    expect(r.text()).toContain(reason);
+    // 平台不再开放：换过去也不能提交，只说这个任务
+    r.page.capabilities.set({ revision: 2, capabilities: [] });
+    await r.signIn(null);
+    expect(r.text()).toContain('平台还没有开放「TTS 配音」');
+    expect(r.text()).toContain('这个账号的本机副本还没有核对完');
+    expect(r.text()).not.toContain(reason);
+  });
+
   it('上一次的结果还在页面上，第二个任务等登录时要说明，登录后接着取', async () => {
     const r = await openPage({ owner: accountA });
     await r.signIn(accountA);
