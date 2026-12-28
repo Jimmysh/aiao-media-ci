@@ -633,10 +633,13 @@ export class LocalImageMvp implements OnInit, OnDestroy {
         failed: '同步未完成'
       })[this.sync().status]
   );
-  readonly adminApi = new ProductClient(() => {
-    if (!this.auth) throw new MediaAccessRefused('账号服务不可用。');
-    return this.auth.authorizeProduct();
-  });
+  readonly adminApi = new ProductClient(
+    () => {
+      if (!this.auth) throw new MediaAccessRefused('账号服务不可用。');
+      return this.auth.authorizeProduct();
+    },
+    () => void this.checkAccount()
+  );
   readonly nativeMode = nativeBackend;
   readonly view = signal<View>('discover');
   /** 打开过图文成片页才有。只用到类型，页面的代码仍然按需加载。 */
@@ -1602,6 +1605,7 @@ export class LocalImageMvp implements OnInit, OnDestroy {
               runRelayTask({
                 id: task.id,
                 authorize: this.relayAuthorization(identity),
+                send: this.adminApi.send,
                 ticket,
                 ratio,
                 signal,
@@ -2159,7 +2163,7 @@ export class LocalImageMvp implements OnInit, OnDestroy {
     }
     this.authMessage.set('');
     try {
-      await verifySyncTarget(await this.adminApi.authorization());
+      await verifySyncTarget(await this.adminApi.authorization(), this.adminApi.send);
       if (
         signal.aborted ||
         version !== this.identityVersion ||
@@ -2243,7 +2247,7 @@ export class LocalImageMvp implements OnInit, OnDestroy {
     this.imageSyncMessage.set('正在保存已确认的图片同步范围…');
     const signal = this.imageSyncScope.signal;
     try {
-      await verifyImageSyncTarget(await this.adminApi.authorization());
+      await verifyImageSyncTarget(await this.adminApi.authorization(), this.adminApi.send);
       signal.throwIfAborted();
       const queue = await this.imageUploadQueue(signal);
       if (scope === 'existing')
@@ -2854,13 +2858,18 @@ export class LocalImageMvp implements OnInit, OnDestroy {
     const { store, access, workspaceId } = await this.imageTransferAccess(signal);
     const { ImageDeleteController } = await import('../local-data/image-delete');
     signal.throwIfAborted();
-    return new ImageDeleteController(store, access, workspaceId, undefined, signal);
+    return new ImageDeleteController(store, access, workspaceId, this.adminApi.send, signal);
   }
   private async imageSyncController(signal = this.imageSyncScope.signal): Promise<ImageSyncController> {
     const { store, access, workspaceId } = await this.imageTransferAccess(signal);
     const { ImageSyncController } = await import('../local-data/image-sync');
     signal.throwIfAborted();
-    return new ImageSyncController(store, access, workspaceId, undefined, signal);
+    return new ImageSyncController(store, access, workspaceId, this.adminApi.send, signal);
+  }
+  /** 请求因为没有权限被拒，可能只是这一项，也可能账号已经不能用：再问一次账号服务和同步服务，账号不能用就断开实时连接。 */
+  private async checkAccount(): Promise<void> {
+    await this.auth?.authorizeProduct().catch(() => undefined);
+    await this.product?.checkAccount();
   }
   private async imageTransferAccess(signal: AbortSignal) {
     const store = this.requireStore(),
@@ -4491,6 +4500,7 @@ export class LocalImageMvp implements OnInit, OnDestroy {
         runRelayTask({
           id,
           authorize: this.relayAuthorization(this.taskOwners()[id]),
+          send: this.adminApi.send,
           ticket,
           ratio,
           signal,
@@ -4543,12 +4553,14 @@ export class LocalImageMvp implements OnInit, OnDestroy {
     this.lifetime.signal.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, 30000);
     try {
-      for (const [id, ticket] of settled)
-        await deleteRelayTask(id, ticket, controller.signal, this.relayAuthorization(this.taskOwners()[id])).then(
+      for (const [id, ticket] of settled) {
+        const authorize = this.relayAuthorization(this.taskOwners()[id]);
+        await deleteRelayTask(id, ticket, controller.signal, this.adminApi.send, authorize).then(
           () => released.push(id),
           // The relay keeps the task until it expires; the ticket stays so a later read can retry.
           () => undefined
         );
+      }
     } finally {
       clearTimeout(timer);
       this.lifetime.signal.removeEventListener('abort', stop);
