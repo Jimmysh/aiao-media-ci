@@ -614,6 +614,25 @@ describe('local changes, deletion and conflict handling', () => {
     r.controller.close();
   });
 
+  it.each([900, 2500])('读一次要 %i 毫秒，读的时候又改了草稿：由后一次采集，采完不再重读', async duration => {
+    const r = await rig();
+    await r.controller.resume();
+    vi.useFakeTimers();
+    r.replica.capture.mockClear().mockResolvedValue(1);
+    const snapshot = await r.port.snapshot([]);
+    r.port.snapshot.mockClear();
+    r.port.snapshot.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(snapshot), duration)));
+    r.controller.captureSoon();
+    await vi.advanceTimersByTimeAsync(450);
+    r.controller.captureSoon();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(r.replica.capture).toHaveBeenCalledOnce();
+    expect(r.controller.state.status).toBe('pending');
+    expect(r.port.snapshot).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    r.controller.close();
+  });
+
   it('等着补采的时候断开或关掉，不再采集', async () => {
     const r = await rig();
     await r.controller.resume();

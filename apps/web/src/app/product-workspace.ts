@@ -88,6 +88,8 @@ interface EnablePlan {
 export class ProductWorkspaceController {
   private generation = 0;
   private captureVersion = 0;
+  /** 最近一次 `captureSoon` 的版本。作废以后要不要重采，只由这一次决定。 */
+  private latestCapture = 0;
   private previewVersion = 0;
   private closed = false;
   private replica: ProductReplica | null = null;
@@ -281,6 +283,7 @@ export class ProductWorkspaceController {
   captureSoon(): void {
     const version = ++this.captureVersion,
       generation = this.generation;
+    this.latestCapture = version;
     if (this.captureTimer) clearTimeout(this.captureTimer);
     this.captureTimer = setTimeout(() => {
       void this.capture(version, generation);
@@ -480,8 +483,9 @@ export class ProductWorkspaceController {
     if (!this.port.profile()?.binding?.initialized) return;
     try {
       const snapshot = await this.port.snapshot(await replica.records());
-      if (!this.current(generation)) return;
-      // 读的时候又有改动，或者别的操作开始了：这份不能用，重新采
+      // 读的时候又改了：后一次采集已经在排队或在读，交给它。这里再排会让它也作废，两次互相作废就永远采不进去
+      if (!this.current(generation) || version !== this.latestCapture) return;
+      // 读的时候别的操作改了记录，或者正在进行：这份不能用，重新采
       if (version !== this.captureVersion || this.frame.value.busy) return this.captureSoon();
       const changed = await replica.capture(snapshot.entries),
         conflicts = await replica.conflicts();
