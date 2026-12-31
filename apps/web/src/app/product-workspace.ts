@@ -277,6 +277,7 @@ export class ProductWorkspaceController {
     }
   }
 
+  /** 停下 350 毫秒后采集。那时正忙就接着等，空闲了再采。 */
   captureSoon(): void {
     const version = ++this.captureVersion,
       generation = this.generation;
@@ -473,12 +474,15 @@ export class ProductWorkspaceController {
 
   private async capture(version: number, generation: number): Promise<void> {
     const replica = this.replica;
-    if (!replica || !this.current(generation) || this.frame.value.busy || this.port.busy()) return;
+    if (!replica || !this.current(generation)) return;
+    if (this.frame.value.busy || this.port.busy()) return this.captureSoon();
     // 第一次同步没做完：现在采集出来的冲突选完了也不算启用，等用户重试，那一轮会接着采集
     if (!this.port.profile()?.binding?.initialized) return;
     try {
       const snapshot = await this.port.snapshot(await replica.records());
-      if (!this.current(generation) || version !== this.captureVersion || this.frame.value.busy) return;
+      if (!this.current(generation)) return;
+      // 读的时候又有改动，或者别的操作开始了：这份不能用，重新采
+      if (version !== this.captureVersion || this.frame.value.busy) return this.captureSoon();
       const changed = await replica.capture(snapshot.entries),
         conflicts = await replica.conflicts();
       if (this.current(generation))
