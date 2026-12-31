@@ -1,4 +1,4 @@
-import { mediaSsoRedirect, readMediaPlatformSso } from '@aiao-media/api-contracts';
+import { mediaSsoRedirect, readIcpFiling, readMediaPlatformSso } from '@aiao-media/api-contracts';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { assertRuntimeReady, assertUnprivileged, runtimeReady, ssoService } from './sso-service.ts';
@@ -18,8 +18,10 @@ export async function startSsoRuntime(environment: NodeJS.ProcessEnv, origin: st
     !upstream.port
   )
     throw new Error('Media SSO gateway must be a configured loopback HTTP origin');
-  const config = readMediaPlatformSso(JSON.parse(await readFile(configPath, 'utf8')));
+  const published = JSON.parse(await readFile(configPath, 'utf8'));
+  const config = readMediaPlatformSso(published);
   if (!config) throw new Error('Media SSO config is missing');
+  const icpFiling = readIcpFiling(published.icpFiling);
   mediaSsoRedirect(config, 'web', new URL(origin));
   const connectionString = (await readFile(databaseFile, 'utf8')).trim();
   const url = URL.parse(connectionString);
@@ -50,6 +52,7 @@ export async function startSsoRuntime(environment: NodeJS.ProcessEnv, origin: st
   }
   return {
     config,
+    icpFiling,
     upstream: upstream.origin,
     service: ssoService(pool),
     ready: () => runtimeReady(pool, config),
